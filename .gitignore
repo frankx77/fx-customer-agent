@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+
+# 虚拟环境
+.venv/
+
+# 密钥与环境变量（含 DEEPSEEK_API_KEY，严禁上传）
+.env
+
+# 构建产物（Chroma 向量库，可重建）
+vector_store/
+
+# IDE
+.idea/
+.vscode/
+
+# 工具目录
+.zcode/
+
+# 日志
+*.log
