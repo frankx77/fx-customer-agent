@@ -1,0 +1,13 @@
+# 核心依赖（安装：pip install -r requirements.txt）
+# 注意：mcp 必须锁 <2（2.x 移除了 FastMCP API）
+fastapi>=0.140
+uvicorn>=0.51
+openai>=2.0          # DeepSeek 兼容 OpenAI API
+pydantic>=2.13
+redis>=8.0
+chromadb>=1.5
+sentence-transformers>=5.0
+tiktoken>=0.13
+python-dotenv>=1.0
+httpx>=0.28          # 测试脚本用
+mcp>=1.29,<2
