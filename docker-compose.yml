@@ -1,0 +1,58 @@
+# 客服 Agent 一键容器化部署（Agent + 3 MCP Server + Redis）
+# 使用: docker compose up --build
+# 注意: 首次启动 knowledge-server 会从 HuggingFace 下载 bge 模型（约 100MB）
+services:
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  knowledge-server:
+    build: .
+    command: python -m uvicorn mcp_servers.knowledge_server.server:http_app --host 0.0.0.0 --port 8766
+    ports:
+      - "8766:8766"
+    volumes:
+      - chroma_data:/app/vector_store
+      - hf_cache:/root/.cache/huggingface
+    environment: &mcp_env
+      REDIS_HOST: redis
+      MCP_SERVERS_JSON: '{"knowledge-server":"http://knowledge-server:8766/mcp","order-server":"http://order-server:8767/mcp","customer-server":"http://customer-server:8768/mcp"}'
+    depends_on:
+      - redis
+
+  order-server:
+    build: .
+    command: python -m uvicorn mcp_servers.order_server.server:http_app --host 0.0.0.0 --port 8767
+    ports:
+      - "8767:8767"
+    environment: *mcp_env
+    depends_on:
+      - redis
+
+  customer-server:
+    build: .
+    command: python -m uvicorn mcp_servers.customer_server.server:http_app --host 0.0.0.0 --port 8768
+    ports:
+      - "8768:8768"
+    environment: *mcp_env
+    depends_on:
+      - redis
+
+  agent:
+    build: .
+    command: python -m uvicorn app:app --host 0.0.0.0 --port 8765
+    ports:
+      - "8765:8765"
+    environment:
+      <<: *mcp_env
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?请在 .env 中配置 DEEPSEEK_API_KEY}
+    depends_on:
+      - redis
+      - knowledge-server
+      - order-server
+      - customer-server
+
+volumes:
+  chroma_data:
+  hf_cache:

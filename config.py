@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """全局可配置参数。所有记忆系统的阈值集中在这里，方便调参。"""
+import json
 import os
 
 # ===== 最近窗口 Memory（功能1）=====
@@ -32,8 +33,9 @@ PROFILE_MODEL = "deepseek-chat"
 PROFILE_TEMPERATURE = 0.2
 
 # ===== Redis =====
-REDIS_HOST = "localhost"
-REDIS_PORT = 6379
+# 支持环境变量覆盖（Docker 部署时 REDIS_HOST=redis）
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 
 # ===== RAG =====
 # embedding 模型（本地加载）
@@ -105,11 +107,15 @@ ROUTER_INTENT_EXAMPLES = {
 
 # ===== MCP Servers =====
 # 各领域 MCP Server 的地址（Streamable HTTP 传输）。集中管理，新增 Server 只改这里。
+# 可用环境变量 MCP_SERVERS_JSON 整体覆盖（Docker/跨机部署时容器间用服务名互访）。
 MCP_SERVERS = {
     "knowledge-server": "http://127.0.0.1:8766/mcp",
     "order-server": "http://127.0.0.1:8767/mcp",
     "customer-server": "http://127.0.0.1:8768/mcp",
 }
+_env_servers = os.getenv("MCP_SERVERS_JSON")
+if _env_servers:
+    MCP_SERVERS = json.loads(_env_servers)
 # 各 Server 端口（run_all.py 一键启动用）
 MCP_SERVER_PORTS = {
     "knowledge-server": 8766,
