@@ -2,8 +2,10 @@
 """一键启动：3 个 MCP Server + Agent（Ctrl+C 全部停止）。
 
 用法：
-    python run_all.py               # 起全部（3 server + agent）
-    python run_all.py --agent-only  # 只起 agent（假定 MCP server 已在跑）
+    python run_all.py                        # 起全部（默认 agent :8765）
+    python run_all.py --agent-port 8001      # agent 换端口（如调试 /docs）
+    python run_all.py --agent-port 8001 --reload   # agent 热重载（开发模式）
+    python run_all.py --agent-only           # 只起 agent（假定 MCP server 已在跑）
 
 子进程输出直接透传到终端，便于观察各服务日志。
 """
@@ -18,18 +20,25 @@ import config
 
 PYTHON = sys.executable
 ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_AGENT_PORT = 8765
 
 
-def _uvicorn_cmd(module, port):
-    return [
+def _uvicorn_cmd(module, port, reload=False):
+    cmd = [
         PYTHON, "-m", "uvicorn",
         module, "--host", "127.0.0.1", "--port", str(port),
     ]
+    if reload:
+        cmd.append("--reload")
+    return cmd
 
 
 def main():
     parser = argparse.ArgumentParser(description="一键启动客服 Agent 全链路")
     parser.add_argument("--agent-only", action="store_true", help="只启动 agent（MCP server 需已在运行）")
+    parser.add_argument("--agent-port", type=int, default=DEFAULT_AGENT_PORT,
+                        help=f"agent 端口（默认 {DEFAULT_AGENT_PORT}）")
+    parser.add_argument("--reload", action="store_true", help="agent 开启热重载（开发调试用）")
     args = parser.parse_args()
 
     procs = []
@@ -43,10 +52,10 @@ def main():
                     cwd=ROOT,
                 ))
 
-        agent_port = 8765
-        print(f"[run_all] 启动 agent :{agent_port}")
+        print(f"[run_all] 启动 agent :{args.agent_port}"
+              f"{'（--reload 热重载）' if args.reload else ''}")
         procs.append(subprocess.Popen(
-            _uvicorn_cmd("app:app", agent_port),
+            _uvicorn_cmd("app:app", args.agent_port, reload=args.reload),
             cwd=ROOT,
         ))
 
