@@ -14,6 +14,7 @@
 import asyncio
 import json
 import logging
+import time
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
@@ -124,12 +125,19 @@ async def list_openai_tools():
 
 async def _call_tool_on(server, name, arguments):
     """在指定 Server 上执行工具，解析 JSON 文本返回 dict。"""
+    start = time.perf_counter()
     result = await _sessions[server].call_tool(name, arguments)
+    latency_ms = (time.perf_counter() - start) * 1000
     for content in result.content:
         text = getattr(content, "text", None)
         if text:
             try:
-                return json.loads(text)
+                data = json.loads(text)
+                logger.info(
+                    "mcp_call server=%s tool=%s latency=%.0fms success=%s",
+                    server, name, latency_ms, data.get("success", False),
+                )
+                return data
             except json.JSONDecodeError:
                 return {"success": False, "error": f"工具 {name} 返回非 JSON 内容"}
     return {"success": False, "error": f"工具 {name} 无文本返回"}

@@ -18,6 +18,8 @@
 """
 import json
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -109,31 +111,41 @@ def health():
     }
 
 
-async def _execute_tool(name, arguments):
+async def _execute_tool(name, arguments, request_id=""):
     """按工具来源分发执行：MCP 工具经 MCP Client，本地工具走 handler。
 
     统一返回标准化结构 {"success": bool, ...}（tools/schema 约定）。
+    输出结构化调用日志（Tool Trace）：tool/latency/success。
     """
     spec = ALL_TOOLS.get(name)
     if spec is None:
         return {"success": False, "error": f"未知工具: {name}"}
+    start = time.perf_counter()
     try:
         if spec.source != "local":
             # MCP Server 提供的工具（如 retrieve_knowledge → knowledge MCP Server）
-            return await mcp_client.call_tool(name, arguments)
-        # 本地工具（订单等，阶段4迁移后改注册源即可）
-        return spec.handler(**arguments)
+            result = await mcp_client.call_tool(name, arguments)
+        else:
+            # 本地工具（订单等，阶段4迁移后改注册源即可）
+            result = spec.handler(**arguments)
     except KeyError as e:
-        return {"success": False, "error": f"工具 {name} 缺少参数: {e}"}
+        result = {"success": False, "error": f"工具 {name} 缺少参数: {e}"}
     except Exception as e:
         logger.exception("[tool] 工具 %s 执行异常", name)
-        return {"success": False, "error": f"工具执行失败: {e}"}
+        result = {"success": False, "error": f"工具执行失败: {e}"}
+    latency_ms = (time.perf_counter() - start) * 1000
+    logger.info(
+        "tool_call name=%s latency=%.0fms success=%s req=%s",
+        name, latency_ms, result.get("success", False), request_id,
+    )
+    return result
 
 
 @app.post("/chat")
 async def chat(request: ChatRequest):
     user_id = request.user_id
     message = request.message
+    request_id = uuid.uuid4().hex[:8]  # 贯穿本次请求的所有日志（Tool Trace）
 
     # 1. 写入用户消息（内部自动维护窗口 + token）
     add_message(user_id, "user", message)
@@ -144,7 +156,7 @@ async def chat(request: ChatRequest):
     # 3. 意图路由：决定「何时调用 RAG / 工具」
     route = classify(message, _prev_user_message(messages, message))
     intent = route["intent"]
-    logger.info("[chat] 路由判定 intent=%s (%s)", intent, route["reason"])
+    logger.info("[chat] req=%s 路由判定 intent=%s (%s)", request_id, intent, route["reason"])
 
     # ----- 分支1：闲聊 —— 不检索、不进工具循环，直接回答 -----
     if intent == "chat":
@@ -158,7 +170,8 @@ async def chat(request: ChatRequest):
         if result.get("success"):
             system_content = RAG_SYSTEM_TEMPLATE.format(context=result.get("context", ""))
             retrieved_count = len(result.get("documents", []))
-            logger.info("[chat] knowledge: 检索命中 %d 条（经 MCP），注入 RAG 上下文", retrieved_count)
+            logger.info("[chat] req=%s knowledge: 检索命中 %d 条（经 MCP），注入 RAG 上下文",
+                        request_id, retrieved_count)
         else:
             # 检索未命中：普通 system + 显式拒答约束，防止编造
             system_content = config.SYSTEM_PROMPT + (
@@ -166,7 +179,8 @@ async def chat(request: ChatRequest):
                 "请明确回答「抱歉，这个问题我暂时无法确认，建议联系人工客服」，不要编造。"
             )
             retrieved_count = 0
-            logger.info("[chat] knowledge: 检索未命中（经 MCP），降级为普通回答 + 拒答约束")
+            logger.info("[chat] req=%s knowledge: 检索未命中（经 MCP），降级为普通回答 + 拒答约束",
+                        request_id)
         _replace_system(messages, system_content)
         response = chat_with_deepseek(messages, tools=None)
         answer = response.choices[0].message.content or ""
@@ -181,11 +195,11 @@ async def chat(request: ChatRequest):
         # ===== 进阶②：token 预算监控 =====
         # 每轮 LLM 调用前，检查上下文是否接近上限
         current_tokens = count_messages_tokens(messages)
-        logger.info("[chat] round=%d 上下文 token≈%d", round_idx, current_tokens)
+        logger.info("[chat] req=%s round=%d 上下文 token≈%d", request_id, round_idx, current_tokens)
         if current_tokens >= config.TOOL_LOOP_TOKEN_LIMIT:
             logger.warning(
-                "[chat] round=%d token=%d 超过预警线 %d，强制收尾（不带工具）",
-                round_idx, current_tokens, config.TOOL_LOOP_TOKEN_LIMIT,
+                "[chat] req=%s round=%d token=%d 超过预警线 %d，强制收尾（不带工具）",
+                request_id, round_idx, current_tokens, config.TOOL_LOOP_TOKEN_LIMIT,
             )
             response = chat_with_deepseek(messages, tools=None)
             answer = response.choices[0].message.content or "抱歉，上下文过长，请开启新对话。"
@@ -215,8 +229,9 @@ async def chat(request: ChatRequest):
                 arguments = json.loads(tool_call.function.arguments)
             except json.JSONDecodeError:
                 arguments = {}
-            logger.info("[chat] round=%d 调用工具 %s(%s)", round_idx, fn_name, arguments)
-            result = await _execute_tool(fn_name, arguments)
+            logger.info("[chat] req=%s round=%d 调用工具 %s(%s)",
+                        request_id, round_idx, fn_name, arguments)
+            result = await _execute_tool(fn_name, arguments, request_id)
             tool_log.append({"tool": fn_name, "args": arguments, "result_preview": str(result)[:120]})
 
             # 把工具结果作为 tool 角色消息回传
@@ -228,7 +243,7 @@ async def chat(request: ChatRequest):
             })
 
     # 超过最大轮数仍有工具调用，强制让模型给出最终回答
-    logger.warning("[chat] 达到最大工具轮数 %d，强制收尾", MAX_TOOL_ROUNDS)
+    logger.warning("[chat] req=%s 达到最大工具轮数 %d，强制收尾", request_id, MAX_TOOL_ROUNDS)
     response = chat_with_deepseek(messages, tools=None)
     answer = response.choices[0].message.content or "抱歉，处理超时，请稍后重试。"
     return _finish(
