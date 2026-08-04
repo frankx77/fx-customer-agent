@@ -10,13 +10,16 @@
 import json
 import logging
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, OpenAI
 
 import config
 
-load_dotenv()
+# .env 统一放 monorepo 根目录（docker-compose 也从根 .env 读取变量）：
+# backend/llm.py → 父目录 backend → 再上一级 = 项目根
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 logger = logging.getLogger(__name__)
 
 # 同步 client：摘要 / 画像抽取等内部调用（非流式）

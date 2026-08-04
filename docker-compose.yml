@@ -1,4 +1,4 @@
-# 客服 Agent 一键容器化部署（Agent + 3 MCP Server + Redis）
+# 客服 Agent 一键容器化部署（monorepo：backend/ 为构建上下文，Agent + 3 MCP Server + Redis）
 # 使用: docker compose up --build
 # 注意: 首次启动 knowledge-server 会从 HuggingFace 下载 bge 模型（约 100MB）
 services:
@@ -8,7 +8,7 @@ services:
       - "6379:6379"
 
   knowledge-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.knowledge_server.server:http_app --host 0.0.0.0 --port 8766
     ports:
       - "8766:8766"
@@ -22,7 +22,7 @@ services:
       - redis
 
   order-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.order_server.server:http_app --host 0.0.0.0 --port 8767
     ports:
       - "8767:8767"
@@ -31,7 +31,7 @@ services:
       - redis
 
   customer-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.customer_server.server:http_app --host 0.0.0.0 --port 8768
     ports:
       - "8768:8768"
@@ -40,7 +40,7 @@ services:
       - redis
 
   agent:
-    build: .
+    build: ./backend
     command: python -m uvicorn app:app --host 0.0.0.0 --port 8765
     ports:
       - "8765:8765"

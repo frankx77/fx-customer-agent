@@ -19,22 +19,25 @@ import time
 import config
 
 PYTHON = sys.executable
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.abspath(__file__))   # backend/
+PROJECT_ROOT = os.path.dirname(ROOT)                # monorepo 根（.venv 在此）
 DEFAULT_AGENT_PORT = 8765
 
 
 def _venv_python():
     """优先使用项目虚拟环境 .venv 的 python（兼容 Windows/Linux）。
 
+    .venv 统一放 monorepo 根目录（gitignore 忽略），backend/ 与根目录都找。
     调用者可能用任意 python（如 Anaconda base）执行本脚本，而项目依赖
     都装在 .venv 里——子进程必须用 .venv 的 python，否则报 No module named uvicorn。
     """
-    for candidate in (
-        os.path.join(ROOT, ".venv", "Scripts", "python.exe"),  # Windows
-        os.path.join(ROOT, ".venv", "bin", "python"),          # Linux/macOS
-    ):
-        if os.path.exists(candidate):
-            return candidate
+    for base in (PROJECT_ROOT, ROOT):
+        for candidate in (
+            os.path.join(base, ".venv", "Scripts", "python.exe"),  # Windows
+            os.path.join(base, ".venv", "bin", "python"),          # Linux/macOS
+        ):
+            if os.path.exists(candidate):
+                return candidate
     return sys.executable  # 找不到 .venv 时回退调用者环境
 
 
