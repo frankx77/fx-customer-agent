@@ -30,6 +30,12 @@ docker compose up -d --build
 > **关于手机 App**：仓库内 `mobile/` 为 App 完整源码（React Native + Expo），供自行部署（EAS Build 出安装包）。
 > 本项目**不提供公共托管的 App** —— 请勿将你的 API 密钥/服务暴露为公共 App 供他人刷量。
 
+## 界面预览
+
+| 登录 | 会话列表 | 流式对话 | 工具调用 |
+|---|---|---|---|
+| ![登录](docs/screenshots/01-login.png) | ![会话列表](docs/screenshots/02-sessions.png) | ![流式对话](docs/screenshots/03-chat-streaming.png) | ![工具调用](docs/screenshots/04-chat-tool.png) |
+
 ## 整体架构
 
 ```mermaid
