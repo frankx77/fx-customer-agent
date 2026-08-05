@@ -15,6 +15,9 @@ Base URL：`http://127.0.0.1:8765`（端口可通过 `run_all.py --agent-port` �
 }
 ```
 
+`session_id`（可选）：v2.0 chat app 传入会话 ID，agent 记忆（recent/summary）按会话隔离，
+画像仍按 user_id；不传则回退按 user_id（兼容 v1 调用）。
+
 **Response**
 
 ```json
@@ -115,6 +118,103 @@ Base URL：`http://127.0.0.1:8765`（端口可通过 `run_all.py --agent-port` �
 
 ```json
 {"deleted_keys": 3}
+```
+
+---
+
+# v2.0 chat app 接口
+
+> 面向 Mobile App（React Native + Expo）。登录为展示型（无认证），
+> 会话历史存 Redis（`history.py`），与 agent 记忆相互独立。
+
+## POST /login
+
+展示型登录：昵称 → 固定 `user_id`（同昵称再登录回到同一用户）。
+
+**Request**
+
+```json
+{"username": "小明"}
+```
+
+**Response**
+
+```json
+{"user_id": "u_4cf350692a", "username": "小明", "created": false}
+```
+
+## POST /sessions
+
+创建新会话。`title` 可省略（默认「新对话」，收到首条用户消息后自动替换为内容前 20 字）。
+
+**Request**
+
+```json
+{"user_id": "u_4cf350692a"}
+```
+
+**Response**
+
+```json
+{"session": {"session_id": "s_04dfcefc9f354e", "user_id": "u_4cf350692a",
+             "title": "新对话", "created_at": 1785813886, "updated_at": 1785813886,
+             "message_count": 0}}
+```
+
+## GET /sessions?user_id=xxx
+
+该用户的会话列表，按最近活跃倒序。
+
+**Response**
+
+```json
+{"sessions": [{"session_id": "s_...", "user_id": "u_...", "title": "江浙沪包邮吗",
+               "created_at": 1785813886, "updated_at": 1785813895, "message_count": 2}]}
+```
+
+## GET /sessions/{session_id}/messages
+
+会话内全部历史消息（从旧到新）。会话不存在返回空列表。
+
+**Response**
+
+```json
+{"session_id": "s_...", "messages": [
+    {"role": "user", "content": "江浙沪包邮吗", "ts": 1785813895},
+    {"role": "assistant", "content": "江浙沪皖满49元包邮。", "ts": 1785813895}
+]}
+```
+
+## DELETE /sessions/{session_id}
+
+删除会话（实体 + 消息 + 用户索引）。
+
+**Response**
+
+```json
+{"deleted": true}
+```
+
+## POST /chat/stream
+
+SSE 流式对话（v2.0 chat app）。Request 与 `/chat` 相同（含可选 `session_id`）。
+
+**事件协议**（`Content-Type: text/event-stream`，每行 `data: {json}\n\n`）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `meta` | `intent` / `reason` | 意图路由结果，最先到达 |
+| `tool` | `tool` / `args` / `result_preview` | 工具循环中正在调用某工具 |
+| `delta` | `content` | 流式 token 片段（可多次，前端累积渲染） |
+| `done` | `answer` / `tools_used` / `intent` / `reason` / `retrieved`? / `token_truncated`? | 完成 |
+| `error` | `message` | 出错，随后连接关闭 |
+
+```text
+data: {"type":"meta","intent":"order","reason":"规则：订单关键词命中"}
+data: {"type":"tool","tool":"get_order_status","args":{"order_id":"10001"},"result_preview":"..."}
+data: {"type":"delta","content":"您的订单"}
+data: {"type":"delta","content":"10001 当前状态为"}
+data: {"type":"done","answer":"您的订单10001当前状态为已发货","tools_used":[...]}
 ```
 
 ## 工具返回结构规范

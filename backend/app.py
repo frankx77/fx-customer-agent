@@ -16,6 +16,7 @@
 与本地注册工具（tools.registry）合并后供 LLM 使用；调用时按 source 分发
 （MCP 工具走 MCP Client，本地工具走 handler）。MCP Server 未启动 → 启动报错。
 """
+import asyncio
 import json
 import logging
 import time
@@ -23,9 +24,12 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from llm import chat_with_deepseek, extract_profile
+import history
+from llm import extract_profile, stream_chat
 from memory import get_memory, add_message, get_profile, update_profile, count_messages_tokens
 from router import classify
 from rag import RAG_SYSTEM_TEMPLATE
@@ -72,10 +76,28 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# CORS：v2.0 chat app（Expo Web 调试 / 将来 H5 复用）。部署到公网前应收紧 allow_origins。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 class ChatRequest(BaseModel):
     user_id: str
+    session_id: str | None = None  # v2.0 chat app：会话作用域（无则回退按 user_id）
     message: str
+
+
+class LoginRequest(BaseModel):
+    username: str
+
+
+class SessionCreate(BaseModel):
+    user_id: str
+    title: str | None = None
 
 
 @app.get("/")
@@ -111,6 +133,40 @@ def health():
     }
 
 
+# ---------------------------------------------------------------------------
+# v2.0 chat app：登录（展示型）+ 会话历史 CRUD
+# ---------------------------------------------------------------------------
+@app.post("/login")
+def login(request: LoginRequest):
+    """展示型登录：无认证。昵称 → 固定 user_id（同昵称再登录回到同一用户）。"""
+    return history.login_user(request.username)
+
+
+@app.post("/sessions")
+def create_session(request: SessionCreate):
+    """创建新会话。"""
+    session = history.create_session(request.user_id, title=request.title)
+    return {"session": session}
+
+
+@app.get("/sessions")
+def list_sessions(user_id: str):
+    """该用户的会话列表（按最近活跃倒序）。"""
+    return {"sessions": history.list_sessions(user_id)}
+
+
+@app.get("/sessions/{session_id}/messages")
+def session_messages(session_id: str):
+    """会话内全部历史消息（从旧到新）。会话不存在返回空列表。"""
+    return {"session_id": session_id, "messages": history.list_messages(session_id)}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    """删除会话（实体 + 消息 + 索引）。"""
+    return {"deleted": history.delete_session(session_id)}
+
+
 async def _execute_tool(name, arguments, request_id=""):
     """按工具来源分发执行：MCP 工具经 MCP Client，本地工具走 handler。
 
@@ -143,26 +199,89 @@ async def _execute_tool(name, arguments, request_id=""):
 
 @app.post("/chat")
 async def chat(request: ChatRequest):
-    user_id = request.user_id
-    message = request.message
+    """非流式对话（兼容 v1 调用方）：收集 _chat_events 全部事件，汇总为原响应结构。"""
+    done = None
+    async for ev in _chat_events(request.user_id, request.session_id, request.message):
+        if ev["type"] == "done":
+            done = ev
+    if done is None:
+        return {"answer": "抱歉，处理失败，请稍后重试。", "tools_used": []}
+    resp = {k: done[k] for k in ("answer", "tools_used", "intent", "reason") if k in done}
+    for k in ("retrieved", "token_truncated"):
+        if k in done:
+            resp[k] = done[k]
+    return resp
+
+
+@app.post("/chat/stream")
+async def chat_stream(request: ChatRequest):
+    """SSE 流式对话（v2.0 chat app）。事件协议（每行 data: {json}）：
+
+    meta  {"type":"meta","intent":"order","reason":"规则：订单关键词命中"}
+    tool  {"type":"tool","tool":"query_order","args":{...},"result_preview":"..."}  工具循环时
+    delta {"type":"delta","content":"您的订单"}                                  可多次
+    done  {"type":"done","answer":"...","tools_used":[...],"intent":"...","reason":"..."}
+    error {"type":"error","message":"..."}                                        随后连接关闭
+    """
+    async def event_stream():
+        try:
+            async for ev in _chat_events(request.user_id, request.session_id, request.message):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            logger.exception("[chat/stream] 流式对话异常")
+            yield f"data: {json.dumps({'type': 'error', 'message': f'服务异常: {e}'}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # 提示反向代理（nginx/caddy）关闭缓冲，保证首字节即达
+            "Connection": "keep-alive",
+        },
+    )
+
+
+async def _chat_events(user_id, session_id, message):
+    """v2.0 统一对话管线：yield 事件 dict（meta/delta/tool/done）。
+
+    非流式 /chat 与流式 /chat/stream 共用。流程（与原 /chat 完全一致）：
+        1. 历史落库（v2.0 chat app，仅 session 场景）
+        2. add_message 写入记忆（窗口+token 管理）→ get_memory 拼装
+        3. 意图路由：chat 直接答 / knowledge 经 MCP 检索注入 / order·unknown 工具循环
+        4. _done 统一收尾：写回回复 + 更新画像
+
+    记忆作用域：有 session_id 时 recent/summary 按会话隔离（同会话多轮上下文互不串），
+    profile 始终按 user_id（用户画像本应跨会话）；无 session_id 回退按 user_id（兼容 v1 调用）。
+    """
     request_id = uuid.uuid4().hex[:8]  # 贯穿本次请求的所有日志（Tool Trace）
+    mem_scope = session_id or user_id
+
+    # 历史落库（v2.0 chat app）
+    if session_id:
+        history.add_message(session_id, "user", message)
 
     # 1. 写入用户消息（内部自动维护窗口 + token）
-    add_message(user_id, "user", message)
+    add_message(mem_scope, "user", message)
 
     # 2. 取拼装好的完整 messages（system[+profile] + summary + recent）
-    messages = get_memory(user_id)
+    messages = get_memory(mem_scope)
 
     # 3. 意图路由：决定「何时调用 RAG / 工具」
     route = classify(message, _prev_user_message(messages, message))
     intent = route["intent"]
     logger.info("[chat] req=%s 路由判定 intent=%s (%s)", request_id, intent, route["reason"])
+    yield {"type": "meta", "intent": intent, "reason": route["reason"]}
 
-    # ----- 分支1：闲聊 —— 不检索、不进工具循环，直接回答 -----
+    # ----- 分支1：闲聊 —— 不检索、不进工具循环，直接流式回答 -----
     if intent == "chat":
-        response = chat_with_deepseek(messages, tools=None)
-        answer = response.choices[0].message.content or ""
-        return _finish(user_id, message, answer, intent=intent, reason=route["reason"])
+        answer = ""
+        async for ev in _stream(messages, tools=None):
+            if ev["type"] == "delta":
+                answer += ev["content"]
+            yield ev
+        yield await _done(user_id, session_id, message, answer, intent=intent, reason=route["reason"])
+        return
 
     # ----- 分支2：政策类 —— 经 MCP 调用 retrieve_knowledge + 阈值门控注入 -----
     if intent == "knowledge":
@@ -182,12 +301,16 @@ async def chat(request: ChatRequest):
             logger.info("[chat] req=%s knowledge: 检索未命中（经 MCP），降级为普通回答 + 拒答约束",
                         request_id)
         _replace_system(messages, system_content)
-        response = chat_with_deepseek(messages, tools=None)
-        answer = response.choices[0].message.content or ""
-        return _finish(
-            user_id, message, answer,
+        answer = ""
+        async for ev in _stream(messages, tools=None):
+            if ev["type"] == "delta":
+                answer += ev["content"]
+            yield ev
+        yield await _done(
+            user_id, session_id, message, answer,
             intent=intent, reason=route["reason"], retrieved=retrieved_count,
         )
+        return
 
     # ----- 分支3：order / unknown —— ReAct 工具循环（MCP + 本地工具合并）-----
     tool_log = []  # 记录本轮调用了哪些工具，用于响应
@@ -201,67 +324,99 @@ async def chat(request: ChatRequest):
                 "[chat] req=%s round=%d token=%d 超过预警线 %d，强制收尾（不带工具）",
                 request_id, round_idx, current_tokens, config.TOOL_LOOP_TOKEN_LIMIT,
             )
-            response = chat_with_deepseek(messages, tools=None)
-            answer = response.choices[0].message.content or "抱歉，上下文过长，请开启新对话。"
-            return _finish(
-                user_id, message, answer, tool_log=tool_log,
+            answer = ""
+            async for ev in _stream(messages, tools=None):
+                if ev["type"] == "delta":
+                    answer += ev["content"]
+                yield ev
+            if not answer:
+                answer = "抱歉，上下文过长，请开启新对话。"
+            yield await _done(
+                user_id, session_id, message, answer, tool_log=tool_log,
                 intent=intent, reason=route["reason"], token_truncated=True,
             )
+            return
 
-        response = chat_with_deepseek(messages, tools=_openai_tools)
-        ai_message = response.choices[0].message
+        # 流式 LLM 调用：delta 先暂存（工具循环中模型可能"自言自语"，
+        # 中间轮文本不进最终 answer，也不透传给前端；仅最终轮逐字输出）
+        tool_request = None
+        answer = ""
+        round_deltas = []
+        async for ev in _stream(messages, tools=_openai_tools):
+            if ev["type"] == "delta":
+                answer += ev["content"]
+                round_deltas.append(ev)
+            elif ev["type"] == "message":  # 模型要求调用工具（stream_chat 一次性给全）
+                tool_request = ev
 
-        # 没有工具调用 → 拿到最终自然语言回复，退出循环
-        if not ai_message.tool_calls:
-            answer = ai_message.content or ""
-            return _finish(
-                user_id, message, answer,
+        # 没有工具调用 → 本轮 delta 即最终答案，逐字透传后收尾
+        if tool_request is None:
+            for ev in round_deltas:
+                yield ev
+            yield await _done(
+                user_id, session_id, message, answer,
                 tool_log=tool_log, intent=intent, reason=route["reason"],
             )
+            return
 
-        # 有工具调用 → 逐个执行，把结果追加回 messages 供下一轮 LLM 使用
-        # 先把 assistant 的 tool_calls 消息存入上下文
-        messages.append(_serialize_assistant_tool_call(ai_message))
+        # 有工具调用 → 把 assistant 的 tool_calls 消息原样存入上下文（字段已齐）
+        messages.append(tool_request)
 
-        for tool_call in ai_message.tool_calls:
-            fn_name = tool_call.function.name
+        for tool_call in tool_request["tool_calls"]:
+            fn_name = tool_call["function"]["name"]
             try:
-                arguments = json.loads(tool_call.function.arguments)
+                arguments = json.loads(tool_call["function"]["arguments"])
             except json.JSONDecodeError:
                 arguments = {}
             logger.info("[chat] req=%s round=%d 调用工具 %s(%s)",
                         request_id, round_idx, fn_name, arguments)
             result = await _execute_tool(fn_name, arguments, request_id)
             tool_log.append({"tool": fn_name, "args": arguments, "result_preview": str(result)[:120]})
+            # 实时告知前端正在调用什么工具
+            yield {"type": "tool", "tool": fn_name, "args": arguments, "result_preview": str(result)[:120]}
 
             # 把工具结果作为 tool 角色消息回传
             messages.append({
                 "role": "tool",
-                "tool_call_id": tool_call.id,
+                "tool_call_id": tool_call["id"],
                 "name": fn_name,
                 "content": json.dumps(result, ensure_ascii=False),
             })
 
     # 超过最大轮数仍有工具调用，强制让模型给出最终回答
     logger.warning("[chat] req=%s 达到最大工具轮数 %d，强制收尾", request_id, MAX_TOOL_ROUNDS)
-    response = chat_with_deepseek(messages, tools=None)
-    answer = response.choices[0].message.content or "抱歉，处理超时，请稍后重试。"
-    return _finish(
-        user_id, message, answer,
+    answer = ""
+    async for ev in _stream(messages, tools=None):
+        if ev["type"] == "delta":
+            answer += ev["content"]
+        yield ev
+    if not answer:
+        answer = "抱歉，处理超时，请稍后重试。"
+    yield await _done(
+        user_id, session_id, message, answer,
         tool_log=tool_log, intent=intent, reason=route["reason"],
     )
 
 
-def _finish(user_id, user_message, answer, tool_log=None, **extra):
-    """统一收尾：写回回复 + 更新画像 + 组装响应。所有分支共用。"""
-    add_message(user_id, "assistant", answer)
-    _update_profile(user_id, user_message, answer)
-    resp = {
-        "answer": answer,
-        "tools_used": tool_log or [],
-    }
+async def _done(user_id, session_id, message, answer, tool_log=None, **extra):
+    """统一收尾：写回回复 + 更新画像 + 组装 done 事件。所有分支共用。
+
+    画像抽取是独立 LLM 调用（同步），丢线程池执行，不阻塞事件循环。
+    """
+    mem_scope = session_id or user_id
+    add_message(mem_scope, "assistant", answer)
+    if session_id:
+        history.add_message(session_id, "assistant", answer)
+    await asyncio.to_thread(_update_profile, user_id, message, answer)
+    resp = {"type": "done", "answer": answer, "tools_used": tool_log or []}
     resp.update(extra)
     return resp
+
+
+async def _stream(messages, tools=None):
+    """透传 llm.stream_chat 的异步生成器（语义上是原有 flow 的流式化）。"""
+    async for ev in stream_chat(messages, tools):
+        yield ev
 
 
 def _prev_user_message(messages, current):
@@ -284,29 +439,6 @@ def _replace_system(messages, new_system):
         profile_part = old.split(marker, 1)[1]
         new_system = f"{new_system}\n\n{marker}{profile_part}"
     messages[0] = {"role": "system", "content": new_system}
-
-
-def _serialize_assistant_tool_call(ai_message):
-    """把带 tool_calls 的 assistant 消息序列化成可回传给 LLM 的 dict。
-
-    DeepSeek/OpenAI 要求：assistant 发起 tool_calls 后，必须把这条 assistant
-    消息原样回传，再跟 tool 结果。content 字段可为 None。
-    """
-    return {
-        "role": "assistant",
-        "content": ai_message.content,
-        "tool_calls": [
-            {
-                "id": tc.id,
-                "type": "function",
-                "function": {
-                    "name": tc.function.name,
-                    "arguments": tc.function.arguments,
-                },
-            }
-            for tc in ai_message.tool_calls
-        ],
-    }
 
 
 def _update_profile(user_id, user_message, ai_message_text):

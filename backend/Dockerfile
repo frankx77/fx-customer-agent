@@ -6,8 +6,12 @@ FROM python:3.13-slim
 WORKDIR /app
 
 # 先装依赖（利用 Docker 层缓存）
+# 使用清华 PyPI 镜像源：torch 等大 wheel（500MB+）直连 pypi.org 仅 200-300kB/s
+# 且慢速长连接易被中断（IncompleteRead）；pip 无断点续传，失败即整体重下。
+# 清华源国内直连 5-20MB/s；另加超时/重试兜底。
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --timeout 120 --retries 5 -r requirements.txt
 
 # 复制代码
 COPY . .

@@ -1,6 +1,8 @@
-# 客服 Agent 一键容器化部署（Agent + 3 MCP Server + Redis）
-# 使用: docker compose up --build
+# 客服 Agent 一键部署（monorepo：backend/ 为后端构建上下文，mobile/ 为 Web 前端）
+# 使用: cp .env.example .env → 填 DEEPSEEK_API_KEY → docker compose up -d --build
+# 浏览器访问 http://localhost:8080（Web 端口可用 WEB_PORT 覆盖）
 # 注意: 首次启动 knowledge-server 会从 HuggingFace 下载 bge 模型（约 100MB）
+# 手机 App（mobile/）仅源码自部署（EAS Build），本项目不提供公共托管 App
 services:
   redis:
     image: redis:7
@@ -8,7 +10,7 @@ services:
       - "6379:6379"
 
   knowledge-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.knowledge_server.server:http_app --host 0.0.0.0 --port 8766
     ports:
       - "8766:8766"
@@ -18,11 +20,13 @@ services:
     environment: &mcp_env
       REDIS_HOST: redis
       MCP_SERVERS_JSON: '{"knowledge-server":"http://knowledge-server:8766/mcp","order-server":"http://order-server:8767/mcp","customer-server":"http://customer-server:8768/mcp"}'
+      # HuggingFace 国内镜像（bge 模型下载；直连 huggingface.co 国内不可达）
+      HF_ENDPOINT: https://hf-mirror.com
     depends_on:
       - redis
 
   order-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.order_server.server:http_app --host 0.0.0.0 --port 8767
     ports:
       - "8767:8767"
@@ -31,7 +35,7 @@ services:
       - redis
 
   customer-server:
-    build: .
+    build: ./backend
     command: python -m uvicorn mcp_servers.customer_server.server:http_app --host 0.0.0.0 --port 8768
     ports:
       - "8768:8768"
@@ -40,7 +44,7 @@ services:
       - redis
 
   agent:
-    build: .
+    build: ./backend
     command: python -m uvicorn app:app --host 0.0.0.0 --port 8765
     ports:
       - "8765:8765"
@@ -52,6 +56,18 @@ services:
       - knowledge-server
       - order-server
       - customer-server
+
+  # Web 前端（静态托管，浏览器访问 http://localhost:8080）
+  # 浏览器直连 agent :8765 调 API（CORS 已开启）；EXPO_PUBLIC_API_URL 构建时注入
+  web:
+    build:
+      context: ./mobile
+      args:
+        EXPO_PUBLIC_API_URL: ${EXPO_PUBLIC_API_URL:-http://localhost:8765}
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      - agent
 
 volumes:
   chroma_data:

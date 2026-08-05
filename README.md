@@ -2,7 +2,39 @@
 
 **Built a modular customer-service AI agent featuring RAG retrieval, MCP-based tool orchestration, dynamic tool discovery, multi-turn memory, and service-oriented architecture.**
 
-基于 **DeepSeek + RAG + 多轮记忆 + MCP 工具化** 的客服智能体，完整展示 LLM 应用到多服务工具系统的工程化路径：记忆分层 → RAG 检索增强 → 确定性意图路由 → MCP 协议工具化。
+基于 **DeepSeek + RAG + 多轮记忆 + MCP 工具化** 的客服智能体，完整展示 LLM 应用到多服务工具系统的工程化路径：记忆分层 → RAG 检索增强 → 确定性意图路由 → MCP 协议工具化。配套 **AI Chat App**（React Native + Expo）全栈应用。
+
+## 快速开始（Docker 一键，约 3 分钟）
+
+> 只需 3 步，浏览器即可使用（无需安装 Python / Node / Redis）。
+
+```bash
+# 1. 克隆仓库
+git clone <仓库地址> && cd customer-agent
+
+# 2. 配置密钥（唯一必填项）
+cp .env.example .env        # 编辑 .env，填入 DEEPSEEK_API_KEY
+
+# 3. 一键启动（6 个容器：Web + Agent + 3 MCP Server + Redis）
+docker compose up -d --build
+
+# 打开浏览器
+# http://localhost:8080
+```
+
+- 首次启动会自动下载 bge 向量模型（约 100MB，已持久化，仅一次）
+- 端口：Web `8080`（可用 `WEB_PORT` 覆盖）、API `8765`
+- 服务器部署：`EXPO_PUBLIC_API_URL` 改为公网地址后 `docker compose up -d --build web`，详见 [`docs/deploy.md`](docs/deploy.md)
+- 停止：`docker compose down`（数据保留在卷中）；彻底清理：`docker compose down -v`
+
+> **关于手机 App**：仓库内 `mobile/` 为 App 完整源码（React Native + Expo），供自行部署（EAS Build 出安装包）。
+> 本项目**不提供公共托管的 App** —— 请勿将你的 API 密钥/服务暴露为公共 App 供他人刷量。
+
+## 界面预览
+
+| 登录 | 会话列表 | 流式对话 | 工具调用 |
+|---|---|---|---|
+| ![登录](docs/screenshots/01-login.png) | ![会话列表](docs/screenshots/02-sessions.png) | ![流式对话](docs/screenshots/03-chat-streaming.png) | ![工具调用](docs/screenshots/04-chat-tool.png) |
 
 ## 整体架构
 
@@ -39,44 +71,70 @@ graph TB
 | 存储 | Redis 7 |
 | 语言 | Python 3.13 |
 
-## 目录结构
+## 目录结构（monorepo：完整全栈应用）
 
 ```
 customer-agent/
-├── app.py                  # Agent 主入口（/chat、/health、/memory 调试）
-├── router.py               # 意图路由（何时调用 RAG）
-├── rag.py                  # RAG pipeline（切分/向量化/两阶段检索）
-├── memory.py               # 四层记忆（Redis）
-├── llm.py                  # DeepSeek 封装（主对话/摘要/画像抽取）
-├── config.py               # 全部配置与阈值集中管理（支持环境变量覆盖）
-├── tools/                  # 工具标准化
-│   ├── schema.py           #   统一输出规范 {"success": bool}
-│   ├── registry.py         #   工具注册表（ToolSpec + OpenAI schema 转换）
-│   ├── knowledge/          #   知识检索（service + tool）
-│   ├── order/              #   订单（service + tool）
-│   └── customer/           #   用户画像（service + tool）
-├── mcp_servers/            # 3 个 MCP Server
-│   ├── knowledge_server/   #   :8766 retrieve_knowledge
-│   ├── order_server/       #   :8767 get_order_status / refund_order
-│   └── customer_server/    #   :8768 get_customer_profile
-├── mcp_client/             # MCP Client（多 Server 注册表）
-├── knowledge/              # FAQ 知识库（markdown）
-├── docs/                   # 架构/MCP/RAG/API 文档
-├── run_all.py              # 一键启动全部服务
-├── run_tests.py            # 一键运行全部测试（自动探测前置）
-└── test_*.py / e2e_rag_test.py   # 测试脚本
+├── backend/                 # 客服 Agent（FastAPI + MCP + RAG + 记忆）
+│   ├── app.py               #   Agent 主入口（/chat、/chat/stream、/login、/sessions）
+│   ├── history.py           #   会话 + 消息历史（v2.0，Redis）
+│   ├── router.py            #   意图路由（何时调用 RAG）
+│   ├── rag.py               #   RAG pipeline（切分/向量化/两阶段检索）
+│   ├── memory.py            #   四层记忆（Redis）
+│   ├── llm.py               #   DeepSeek 封装（异步流式 / 摘要 / 画像抽取）
+│   ├── config.py            #   全部配置与阈值集中管理（支持环境变量覆盖）
+│   ├── tools/               #   工具标准化（schema / registry / 三领域 service+tool）
+│   ├── mcp_servers/         #   3 个 MCP Server（knowledge :8766 / order :8767 / customer :8768）
+│   ├── mcp_client/          #   MCP Client（多 Server 注册表）
+│   ├── knowledge/           #   FAQ 知识库（markdown）
+│   ├── run_all.py           #   一键启动全部服务
+│   ├── run_tests.py         #   一键运行全部测试
+│   ├── Dockerfile           #   Agent 镜像（单镜像多命令）
+│   └── test_*.py / e2e_*.py #   测试脚本（8 个文件）
+├── mobile/                  # AI Chat App（React Native + Expo）
+│   ├── app/                 #   expo-router 页面（login / 会话列表 / chat/[id]）
+│   └── src/                 #   api（含 SSE client）/ components / hooks / context
+├── docs/                    # 架构 / MCP / RAG / API / 部署文档
+├── docker-compose.yml       # 一键容器化部署（Agent + 3 MCP + Redis）
+├── .env                     # 环境变量（根目录，gitignore 忽略）
+└── README.md
 ```
 
-## 快速开始
+## v2.0：AI Chat App（Mobile）
 
-前置依赖：Python 3.13+、Redis（localhost:6379）
+在 v1 后端基础上构建移动端聊天应用：**Mobile App → HTTP/SSE → FastAPI → Agent Backend**。
+
+```mermaid
+graph LR
+    App[React Native + Expo] -->|HTTP/SSE| API[FastAPI :8765]
+    API -->|/chat/stream SSE| Agent[Agent 核心<br/>记忆/路由/工具]
+    API -->|/sessions /login| Redis[(Redis)]
+    Agent --> LLM[DeepSeek]
+```
+
+- **流式输出**：`POST /chat/stream`（SSE：`meta → tool → delta → done`），事件循环非阻塞（异步 LLM client）
+- **历史记录**：`/sessions` CRUD + 消息历史（Redis），会话标题自动取首条消息，记忆按会话隔离、画像跨会话保留
+- **登录**：展示型无认证（昵称 → 固定 user_id）
+- **UI**：极简高级感（暖白底 + 墨黑强调 + 细分割线），Markdown 渲染，工具调用实时提示
 
 ```bash
-# 1. 安装依赖
+# 后端已跑时，启动前端（Node 20+）
+cd mobile && npm install && npx expo start   # Expo Go 扫码 / 按 w 开 Web
+```
+
+部署（手机 → 公网 API → 服务器）见 [`docs/deploy.md`](docs/deploy.md)，新接口文档见 [`docs/api.md`](docs/api.md)。
+
+## 开发者模式（非 Docker，本地改代码调试）
+
+前置依赖：Python 3.13+、Redis（localhost:6379）、Node 20+（仅前端）
+
+```bash
+# 1. 进入后端目录，安装依赖
+cd backend
 pip install -r requirements.txt
 
-# 2. 配置密钥（复制模板并填入 DEEPSEEK_API_KEY）
-cp .env.example .env
+# 2. 配置密钥（复制根目录模板，.env 放仓库根）
+cp ../.env.example ../.env   # 填入 DEEPSEEK_API_KEY
 
 # 3. 构建向量库（首次）
 python test_rag.py
@@ -84,8 +142,11 @@ python test_rag.py
 # 4. 一键启动全部服务（3 个 MCP Server + Agent）
 python run_all.py --agent-port 8001 --reload
 
-# 5. 网页调试
-# http://127.0.0.1:8001/docs
+# 5. 前端（另开终端）
+cd ../mobile && npm install && npx expo start   # Expo Go 扫码 / 按 w 开 Web
+
+# 6. 网页调试
+# http://127.0.0.1:8001/docs（后端）/ http://localhost:8081（前端）
 ```
 
 ## 运行示例

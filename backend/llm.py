@@ -10,16 +10,26 @@
 import json
 import logging
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
 import config
 
-load_dotenv()
+# .env 统一放 monorepo 根目录（docker-compose 也从根 .env 读取变量）：
+# backend/llm.py → 父目录 backend → 再上一级 = 项目根
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 logger = logging.getLogger(__name__)
 
+# 同步 client：摘要 / 画像抽取等内部调用（非流式）
 client = OpenAI(
+    api_key=os.getenv("DEEPSEEK_API_KEY"),
+    base_url="https://api.deepseek.com",
+)
+# 异步 client：v2.0 chat app 流式对话。
+# 必须用异步：同步 client 的流式调用会阻塞事件循环，导致其他请求全部排队。
+aclient = AsyncOpenAI(
     api_key=os.getenv("DEEPSEEK_API_KEY"),
     base_url="https://api.deepseek.com",
 )
@@ -45,6 +55,58 @@ def chat_with_deepseek(messages, tools=None):
         temperature=config.CHAT_TEMPERATURE,
     )
     return response
+
+
+async def stream_chat(messages, tools=None):
+    """流式主对话（v2.0 chat app）。异步生成器，逐段产出事件 dict：
+
+        {"type": "delta", "content": str}        流式 token 片段（可多次）
+        {"type": "message", "role": "assistant", 模型要求调用工具时，一次性给出
+         "content": ..., "tool_calls": [...]}    完整 assistant 消息（已含 id/type）
+
+    与 chat_with_deepseek 同协议：调用方收到 message 事件后，把该消息原样回传，
+    再追加 tool 结果。返回流内容时不会再有 message 事件。
+    """
+    response = await aclient.chat.completions.create(
+        model=config.CHAT_MODEL,
+        messages=messages,
+        tools=tools,
+        tool_choice="auto" if tools else None,
+        temperature=config.CHAT_TEMPERATURE,
+        stream=True,
+    )
+    content_parts = []
+    tool_calls = {}  # index -> {"id": str, "function": {"name": str, "arguments": str}}
+    async for chunk in response:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if delta.content:
+            content_parts.append(delta.content)
+            yield {"type": "delta", "content": delta.content}
+        if delta.tool_calls:
+            # OpenAI 流式协议：tool_calls 按 index 分片到达，需跨 chunk 累积拼接
+            for tc in delta.tool_calls:
+                entry = tool_calls.setdefault(
+                    tc.index, {"id": "", "function": {"name": "", "arguments": ""}}
+                )
+                if tc.id:
+                    entry["id"] = tc.id
+                if tc.function:
+                    if tc.function.name:
+                        entry["function"]["name"] += tc.function.name
+                    if tc.function.arguments:
+                        entry["function"]["arguments"] += tc.function.arguments
+    if tool_calls:
+        yield {
+            "type": "message",
+            "role": "assistant",
+            "content": "".join(content_parts) or None,
+            "tool_calls": [
+                {"id": entry["id"], "type": "function", "function": entry["function"]}
+                for _, entry in sorted(tool_calls.items())
+            ],
+        }
 
 
 # ---------------------------------------------------------------------------
