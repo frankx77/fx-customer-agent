@@ -12,12 +12,15 @@
 import logging
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 import config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-mcp = FastMCP("customer-server")
+mcp = FastMCP("customer-server", transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=False,  # 容器内以服务名互访（knowledge-server:8766），默认 localhost 白名单会拒绝
+    ))
 
 # 注册工具（tools/customer_tools.py 中定义，避免 server.py 膨胀）
 from .tools import register_tools  # noqa: E402

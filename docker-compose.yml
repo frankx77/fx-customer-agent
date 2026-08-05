@@ -20,6 +20,8 @@ services:
     environment: &mcp_env
       REDIS_HOST: redis
       MCP_SERVERS_JSON: '{"knowledge-server":"http://knowledge-server:8766/mcp","order-server":"http://order-server:8767/mcp","customer-server":"http://customer-server:8768/mcp"}'
+      # HuggingFace 国内镜像（bge 模型下载；直连 huggingface.co 国内不可达）
+      HF_ENDPOINT: https://hf-mirror.com
     depends_on:
       - redis
 
